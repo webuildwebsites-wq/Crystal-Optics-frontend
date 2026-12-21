@@ -114,17 +114,34 @@ export const getFrameTypes = async () => {
     }
 };
 
-export const getProductNames = async (search = '', page = 1, limit = 100, brand = '', category = '') => {
+export const getProductNames = async (search = '', page = 1, limit = 100, brand = '', category = '', customerId = '') => {
     try {
         const queryParams = new URLSearchParams({ page, limit });
         if (search) queryParams.append('search', search);
         if (brand) queryParams.append('brand', brand);
         if (category) queryParams.append('category', category);
+        if (customerId) queryParams.append('customerId', customerId);
         const response = await api.get(`/api/order/product-names?${queryParams.toString()}`);
         return response.data;
     } catch (error) {
         console.error('Error fetching product names:', error);
         return { success: false, data: [] };
+    }
+};
+
+export const lookupCustomerPrices = async (customerId, productIds = []) => {
+    try {
+        if (!customerId || !Array.isArray(productIds) || productIds.length === 0) {
+            return { success: true, data: { prices: {} } };
+        }
+        const response = await api.post('/api/order/customer-prices/lookup', {
+            customerId,
+            productIds,
+        });
+        return response.data;
+    } catch (error) {
+        console.error('Error looking up customer prices:', error);
+        return { success: false, data: { prices: {} } };
     }
 };
 

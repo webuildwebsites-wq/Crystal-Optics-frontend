@@ -14,6 +14,7 @@ import CustomToggle from '../components/ui/CustomToggle';
 import ConfirmationModal from '../components/ui/ConfirmationModal';
 import OrderLensRangeModal from '../components/ui/OrderLensRangeModal';
 import OrderMatrixQuickOrderModal from '../components/ui/OrderMatrixQuickOrderModal';
+import PriceEditModal from '../components/ui/PriceEditModal';
 
 import { getAllCustomers, getCustomerById } from '../services/customerService';
 import {
@@ -24,8 +25,10 @@ import {
     getProductById,
     resolveProductBase,
     createBulkOrders,
-    getCategoriesByBrand
+    getCategoriesByBrand,
+    lookupCustomerPrices,
 } from '../services/orderService';
+import { getOrderPriceEditAccess } from '../services/configService';
 import { getAllVendors } from '../services/vendorService';
 import { useNavigate, useParams, useLocation } from 'react-router-dom';
 import { PATHS } from '../routes/paths';
@@ -472,6 +475,29 @@ const OrderWizard = () => {
     const isViewMode = pathname.includes('/view/');
     const isReadOnly = isViewMode;
 
+    // Customer-wise price editing permission (new orders and Draft orders only)
+    const [canEditOrderPrice, setCanEditOrderPrice] = useState(() => {
+        const empType = (user?.EmployeeType || '').toString().toUpperCase();
+        return ['SUPERADMIN', 'ADMIN', 'PLATFORM_OWNER'].includes(empType);
+    });
+    const [isLoadedDraftOrder, setIsLoadedDraftOrder] = useState(false);
+    const [priceEditModal, setPriceEditModal] = useState({ isOpen: false, index: null });
+    const canEditPrice = (!isEditMode || isLoadedDraftOrder) && !isReadOnly && canEditOrderPrice;
+
+    useEffect(() => {
+        let active = true;
+        getOrderPriceEditAccess()
+            .then((res) => {
+                if (active && res?.success && typeof res.data?.canEditOrderPrice === 'boolean') {
+                    setCanEditOrderPrice(res.data.canEditOrderPrice);
+                }
+            })
+            .catch(() => {
+                // Keep default admin check fallback on network failure
+            });
+        return () => { active = false; };
+    }, []);
+
     const [fetchingOrder, setFetchingOrder] = useState(!!id);
     const [activeProductIndex, setActiveProductIndex] = useState(0);
 
@@ -534,6 +560,11 @@ const OrderWizard = () => {
         unit: 'piece',
         price: 0,
         sellingPrice: 0,
+        defaultPrice: 0,
+        originalResolvedPrice: 0,
+        isCustomerPrice: false,
+        priceEdited: false,
+        priceUpdateMode: '',
         basePrice: 0,
         discount: 0,
         brand: '',
@@ -806,10 +837,15 @@ const OrderWizard = () => {
             Yup.object().shape({
                 orderType: Yup.string(),
                 price: Yup.number().test('min-base-price', function (value) {
-                    const { basePrice, productName } = this.parent;
+                    const { basePrice, productName, priceEdited } = this.parent;
                     if (!productName) return true;
+                    const p = Number(value ?? 0);
+                    if (!Number.isFinite(p) || p < 0) {
+                        return this.createError({ message: 'Price cannot be negative' });
+                    }
+                    // Authorized users creating a new order may increase or decrease price
+                    if (canEditPrice || priceEdited) return true;
                     const baseP = Number(basePrice || 0);
-                    const p = Number(value || 0);
                     if (baseP > 0 && p < baseP) {
                         return this.createError({ message: `Selling price cannot be less than original price (₹${baseP})` });
                     }
@@ -855,15 +891,21 @@ const OrderWizard = () => {
         validationSchema,
         onSubmit: async (values) => {
             try {
-                // Selling price cannot decrease below base price
+                // Price validation: authorized users may adjust price up or down during order creation
                 for (let i = 0; i < (values.products || []).length; i++) {
                     const p = values.products[i];
                     if (p.productName || p.productId) {
-                        const baseP = Number(p.basePrice || 0);
-                        const currentP = Number(p.price || 0);
-                        if (baseP > 0 && currentP < baseP) {
-                            toast.error(`Selling price for "${p.productName || `Item #${i + 1}`}" cannot be less than original base price (₹${baseP})`);
+                        const currentP = Number(p.price ?? 0);
+                        if (!Number.isFinite(currentP) || currentP < 0) {
+                            toast.error(`Selling price for "${p.productName || `Item #${i + 1}`}" must be 0 or greater`);
                             return;
+                        }
+                        if (!canEditPrice) {
+                            const baseP = Number(p.basePrice || 0);
+                            if (baseP > 0 && currentP < baseP) {
+                                toast.error(`Selling price for "${p.productName || `Item #${i + 1}`}" cannot be less than original base price (₹${baseP})`);
+                                return;
+                            }
                         }
                     }
                 }
@@ -962,6 +1004,11 @@ const OrderWizard = () => {
                         const order = response.data;
                         isMappingData.current = true;
 
+                        const allDraft = Array.isArray(order.orders) && order.orders.length > 0
+                            ? order.orders.every((o) => (o.status || '').toUpperCase() === 'DRAFT')
+                            : (order.status || '').toUpperCase() === 'DRAFT';
+                        setIsLoadedDraftOrder(allDraft);
+
                         // Deep mapping from backend order structure to Formik values
                         const mappedValues = {
                             ...initialValues,
@@ -994,6 +1041,11 @@ const OrderWizard = () => {
                                     price: prod.price || 0,
                                     sellingPrice: prod.sellingPrice || prod.price || 0,
                                     basePrice: prod.basePrice || prod.price || 0,
+                                    originalResolvedPrice: prod.price || 0,
+                                    defaultPrice: prod.defaultPrice || prod.basePrice || prod.price || 0,
+                                    isCustomerPrice: false,
+                                    priceEdited: false,
+                                    priceUpdateMode: '',
                                     discount: prod.discountAmount !== undefined ? prod.discountAmount : (prod.discount || 0),
                                     powerMode: powersSource?.length === 1 ? 'single' : 'both',
                                     productMode: isRx ? 'rx' : 'stock',
@@ -1212,9 +1264,9 @@ const OrderWizard = () => {
 
                         await formik.setValues(mappedValues);
 
-                        // Also trigger customer details fetch for ship-to addresses
+                        // Also trigger customer details fetch for ship-to addresses without overwriting saved draft prices
                         if (mappedValues.customerId) {
-                            handleCustomerChange(mappedValues.customerId);
+                            handleCustomerChange(mappedValues.customerId, true);
                         }
 
                         // Release mapping lock after state updates have propagated
@@ -1412,6 +1464,7 @@ const OrderWizard = () => {
                 discountAmount: discountAmount,
                 price: price,
                 sellingPrice: price,
+                ...(prod.priceEdited ? { priceUpdateMode: prod.priceUpdateMode || 'ORDER_ONLY', priceEdited: true } : {}),
                 buyingPrice: parseFloat(prod.buyingPrice) || 0,
                 gst: parseFloat(prod.gstDetails?.gstPercent) || 0,
                 hsnSac: prod.HSNSAC || '',
@@ -1598,6 +1651,7 @@ const OrderWizard = () => {
                             unit: (prod.unit || 'pair').toUpperCase(),
                             price: vPrice,
                             sellingPrice: parseFloat(variant.sellingPrice || rangeGroup.sellingPrice || prod.sellingPrice || vPrice) || vPrice,
+                            ...(prod.priceEdited ? { priceUpdateMode: prod.priceUpdateMode || 'ORDER_ONLY', priceEdited: true } : {}),
                             buyingPrice: parseFloat(variant.buyingPrice || rangeGroup.buyingPrice || prod.buyingPrice) || 0,
                             mrp: parseFloat(variant.mrp || rangeGroup.mrp || prod.MRP) || 0,
                             sph: parseFloat(variant.sph) || 0,
@@ -1700,13 +1754,19 @@ const OrderWizard = () => {
             for (let i = 0; i < (formik.values.products || []).length; i++) {
                 const p = formik.values.products[i];
                 if (p.productName || p.productId) {
-                    const baseP = Number(p.basePrice || 0);
-                    const currentP = Number(p.price || 0);
-                    if (baseP > 0 && currentP < baseP) {
-                        toast.error(`Selling price for "${p.productName || `Item #${i + 1}`}" cannot be less than original base price (₹${baseP})`);
-                        formik.setFieldValue(`products.${i}.price`, baseP);
-                        formik.setFieldValue(`products.${i}.sellingPrice`, baseP);
+                    const currentP = Number(p.price ?? 0);
+                    if (!Number.isFinite(currentP) || currentP < 0) {
+                        toast.error(`Selling price for "${p.productName || `Item #${i + 1}`}" must be 0 or greater`);
                         return;
+                    }
+                    if (!canEditPrice) {
+                        const baseP = Number(p.basePrice || 0);
+                        if (baseP > 0 && currentP < baseP) {
+                            toast.error(`Selling price for "${p.productName || `Item #${i + 1}`}" cannot be less than original base price (₹${baseP})`);
+                            formik.setFieldValue(`products.${i}.price`, baseP);
+                            formik.setFieldValue(`products.${i}.sellingPrice`, baseP);
+                            return;
+                        }
                     }
                 }
             }
@@ -1763,11 +1823,16 @@ const OrderWizard = () => {
     }, []);
 
     // Handle Product Name Search
-    // Local store for search timer
+    // Local stores for search debounce, race-guard sequence, and latest customerId (avoids stale closures)
     const searchTimeout = useRef(null);
+    const searchSeqRef = useRef(0);
+    const customerIdRef = useRef(formik.values.customerId || '');
+    customerIdRef.current = formik.values.customerId || '';
 
-    const searchProductsForIndex = (search = '', index) => {
+    const searchProductsForIndex = (search = '', index, explicitCustomerId = undefined) => {
         if (searchTimeout.current) clearTimeout(searchTimeout.current);
+
+        const reqSeq = ++searchSeqRef.current;
 
         searchTimeout.current = setTimeout(async () => {
             const product = formik.values.products[index];
@@ -1775,32 +1840,59 @@ const OrderWizard = () => {
             const categoryId = product?.categoryId || '';
             const brandName = configs.brand?.find(b => b._id === brandId)?.name || '';
             const categoryName = configs.category?.find(c => c._id === categoryId)?.name || '';
+            const activeCustomerId = explicitCustomerId !== undefined
+                ? explicitCustomerId
+                : (customerIdRef.current || formik.values.customerId || '');
 
-            console.log('Searching products for index:', index, { search, brand: brandName, category: categoryName });
+            console.log('Searching products for index:', index, { search, brand: brandName, category: categoryName, customerId: activeCustomerId });
             setLoadingProductNames(true);
             try {
-                const response = await getProductNames(search, 1, 100, brandName, categoryName);
+                const response = await getProductNames(
+                    search,
+                    1,
+                    100,
+                    brandName,
+                    categoryName,
+                    activeCustomerId
+                );
+                // Ignore stale responses that resolved after a newer search/customer switch
+                if (reqSeq !== searchSeqRef.current) return;
+
                 const rawData = response?.data || response;
                 const items = Array.isArray(rawData?.data)
                     ? rawData.data
                     : (Array.isArray(rawData) ? rawData : (Array.isArray(response) ? response : []));
                 console.log('Fetched products:', items);
                 setProductNames(items.map(p => {
-                    const sellingP = p.sellingPrice != null && Number(p.sellingPrice) > 0 ? Number(p.sellingPrice) : Number(p.price || p.mrp || 0);
+                    const sellingP = p.sellingPrice != null && Number(p.sellingPrice) >= 0 && p.isCustomerPrice
+                        ? Number(p.sellingPrice)
+                        : (p.sellingPrice != null && Number(p.sellingPrice) > 0 ? Number(p.sellingPrice) : Number(p.price || p.mrp || 0));
+                    const defaultP = p.defaultPrice != null ? Number(p.defaultPrice) : sellingP;
                     return {
                         value: p._id || p.id || p.productName || '',
                         label: p.productName || p.name || '',
                         price: sellingP,
                         sellingPrice: sellingP,
+                        defaultPrice: defaultP,
+                        isCustomerPrice: Boolean(p.isCustomerPrice),
+                        _priceCustomerId: activeCustomerId,
                         buyingPrice: Number(p.buyingPrice || p.price || 0),
                         mrp: Number(p.mrp || 0),
-                        raw: { ...p, sellingPrice: sellingP }
+                        raw: {
+                            ...p,
+                            sellingPrice: sellingP,
+                            defaultPrice: defaultP,
+                            isCustomerPrice: Boolean(p.isCustomerPrice),
+                            _priceCustomerId: activeCustomerId,
+                        }
                     };
                 }));
             } catch (error) {
                 console.error('Failed to fetch product names:', error);
             } finally {
-                setLoadingProductNames(false);
+                if (reqSeq === searchSeqRef.current) {
+                    setLoadingProductNames(false);
+                }
             }
         }, 300);
     };
@@ -1851,12 +1943,22 @@ const OrderWizard = () => {
                 formik.setFieldValue(`${prefix}availability`, 'in-house');
             }
 
-            const customerSellingPrice = rawProd.sellingPrice != null && Number(rawProd.sellingPrice) > 0
-                ? Number(rawProd.sellingPrice)
-                : Number(rawProd.price || 0);
+            const customerSellingPrice = rawProd.isCustomerPrice
+                ? Number(rawProd.sellingPrice ?? rawProd.price ?? 0)
+                : (rawProd.sellingPrice != null && Number(rawProd.sellingPrice) > 0
+                    ? Number(rawProd.sellingPrice)
+                    : Number(rawProd.price || 0));
+            const catalogDefaultPrice = rawProd.defaultPrice != null
+                ? Number(rawProd.defaultPrice)
+                : customerSellingPrice;
             formik.setFieldValue(`${prefix}price`, customerSellingPrice);
             formik.setFieldValue(`${prefix}sellingPrice`, customerSellingPrice);
             formik.setFieldValue(`${prefix}basePrice`, customerSellingPrice);
+            formik.setFieldValue(`${prefix}originalResolvedPrice`, customerSellingPrice);
+            formik.setFieldValue(`${prefix}defaultPrice`, catalogDefaultPrice);
+            formik.setFieldValue(`${prefix}isCustomerPrice`, Boolean(rawProd.isCustomerPrice));
+            formik.setFieldValue(`${prefix}priceEdited`, false);
+            formik.setFieldValue(`${prefix}priceUpdateMode`, '');
             formik.setFieldValue(`${prefix}buyingPrice`, Number(rawProd.buyingPrice || rawProd.price || 0));
             formik.setFieldValue(`${prefix}MRP`, rawProd.mrp || rawProd.MRP || 0);
             formik.setFieldValue(`${prefix}qty`, 1);
@@ -1950,6 +2052,36 @@ const OrderWizard = () => {
 
             // Fetch full product details from API to get ALL fields (expiry, coating, etc.)
             const productId = rawProd._id || rawProd.id;
+            const currentCustomerId = customerIdRef.current || formik.values.customerId || '';
+            let hasResolvedCustomerPrice = Boolean(rawProd.isCustomerPrice);
+
+            // Safety net: if product option was loaded for a different/empty customerId (stale dropdown),
+            // verify and apply the customer's permanently saved price directly from DB.
+            if (
+                productId &&
+                currentCustomerId &&
+                (!isEditMode || isLoadedDraftOrder) &&
+                rawProd._priceCustomerId !== currentCustomerId
+            ) {
+                lookupCustomerPrices(currentCustomerId, [productId])
+                    .then((priceRes) => {
+                        const entry = priceRes?.data?.prices?.[productId];
+                        if (entry !== undefined && Number.isFinite(Number(entry.price))) {
+                            const custP = Number(entry.price);
+                            hasResolvedCustomerPrice = true;
+                            formik.setFieldValue(`${prefix}price`, custP);
+                            formik.setFieldValue(`${prefix}sellingPrice`, custP);
+                            formik.setFieldValue(`${prefix}basePrice`, custP);
+                            formik.setFieldValue(`${prefix}originalResolvedPrice`, custP);
+                            formik.setFieldValue(`${prefix}defaultPrice`, catalogDefaultPrice);
+                            formik.setFieldValue(`${prefix}isCustomerPrice`, true);
+                            formik.setFieldValue(`${prefix}priceEdited`, false);
+                            formik.setFieldValue(`${prefix}priceUpdateMode`, '');
+                        }
+                    })
+                    .catch((err) => console.error('Failed to sync customer price on select:', err));
+            }
+
             // Capture prices already resolved from inventory search results (set synchronously above)
             // so the async fetch never overwrites them with stale/zero values.
             const resolvedSellingPrice = customerSellingPrice;
@@ -1980,10 +2112,12 @@ const OrderWizard = () => {
                     set('brand', brandInfo.brandName);
                     // Only update price/MRP from full product if the search-result price was 0,
                     // otherwise keep the fresher inventory price already set synchronously.
-                    if (resolvedSellingPrice <= 0 && Number(fullProd.price) > 0) {
+                    if (!hasResolvedCustomerPrice && resolvedSellingPrice <= 0 && Number(fullProd.price) > 0) {
                         formik.setFieldValue(`${prefix}price`, Number(fullProd.price));
                         formik.setFieldValue(`${prefix}sellingPrice`, Number(fullProd.price));
                         formik.setFieldValue(`${prefix}basePrice`, Number(fullProd.price));
+                        formik.setFieldValue(`${prefix}originalResolvedPrice`, Number(fullProd.price));
+                        formik.setFieldValue(`${prefix}defaultPrice`, Number(fullProd.price));
                     }
                     if (resolvedMRP <= 0 && Number(fullProd.mrp || fullProd.MRP) > 0) {
                         formik.setFieldValue(`${prefix}MRP`, Number(fullProd.mrp || fullProd.MRP));
@@ -2098,11 +2232,13 @@ const OrderWizard = () => {
                                 ? Number(defaultBatch.costPrice) 
                                 : sPrice);
 
-                        // Only fallback to batch prices if the product prices were not already resolved from inventory search
-                        if (resolvedSellingPrice <= 0 && sPrice > 0) {
+                        // Only fallback to batch prices if the product prices were not already resolved from inventory search or customer-specific pricing
+                        if (!hasResolvedCustomerPrice && resolvedSellingPrice <= 0 && sPrice > 0) {
                             formik.setFieldValue(`${prefix}price`, sPrice);
                             formik.setFieldValue(`${prefix}sellingPrice`, sPrice);
                             formik.setFieldValue(`${prefix}basePrice`, sPrice);
+                            formik.setFieldValue(`${prefix}originalResolvedPrice`, sPrice);
+                            formik.setFieldValue(`${prefix}defaultPrice`, sPrice);
                         }
                         if (resolvedBuyingPrice <= 0 && bPrice > 0) {
                             formik.setFieldValue(`${prefix}buyingPrice`, bPrice);
@@ -2127,10 +2263,10 @@ const OrderWizard = () => {
     const activeProductCategoryId = activeProduct?.categoryId;
 
     useEffect(() => {
-        if (activeProduct) {
-            searchProductsForIndex('', activeProductIndex);
+        if (activeProduct && !isMappingData.current) {
+            searchProductsForIndex('', activeProductIndex, formik.values.customerId || '');
         }
-    }, [activeProductIndex, activeProductBrandId, activeProductCategoryId]);
+    }, [activeProductIndex, activeProductBrandId, activeProductCategoryId, formik.values.customerId]);
 
     // Dynamic Category Loading for active brand selection
     useEffect(() => {
@@ -2233,11 +2369,25 @@ const OrderWizard = () => {
     // ]);
 
     // Handle Customer Change
-    const handleCustomerChange = async (customerId) => {
+    const handleCustomerChange = async (customerId, skipPriceLookup = false) => {
+        customerIdRef.current = customerId || '';
         formik.setFieldValue('customerId', customerId);
         if (!customerId) {
             setSelectedCustomer(null);
             setShipToAddresses([]);
+            // Clear customer-specific price overrides when customer is cleared
+            (formik.values.products || []).forEach((prod, idx) => {
+                if (prod?.productId && prod?.isCustomerPrice) {
+                    const fallbackP = Number(prod.defaultPrice || prod.basePrice || 0);
+                    formik.setFieldValue(`products.${idx}.price`, fallbackP);
+                    formik.setFieldValue(`products.${idx}.sellingPrice`, fallbackP);
+                    formik.setFieldValue(`products.${idx}.basePrice`, fallbackP);
+                    formik.setFieldValue(`products.${idx}.originalResolvedPrice`, fallbackP);
+                    formik.setFieldValue(`products.${idx}.isCustomerPrice`, false);
+                    formik.setFieldValue(`products.${idx}.priceEdited`, false);
+                    formik.setFieldValue(`products.${idx}.priceUpdateMode`, '');
+                }
+            });
             return;
         }
 
@@ -2247,6 +2397,39 @@ const OrderWizard = () => {
                 const customer = res.data;
                 setSelectedCustomer(customer);
                 setShipToAddresses(customer.customerShipToDetails || []);
+            }
+
+            // Automatically apply saved customer-specific prices to any already-selected products
+            const existingProductIds = (formik.values.products || [])
+                .map((p) => p?.productId)
+                .filter(Boolean);
+            if (!skipPriceLookup && (!isEditMode || isLoadedDraftOrder) && existingProductIds.length > 0) {
+                const priceRes = await lookupCustomerPrices(customerId, existingProductIds);
+                const priceMap = priceRes?.data?.prices || {};
+                (formik.values.products || []).forEach((prod, idx) => {
+                    if (!prod?.productId) return;
+                    const customEntry = priceMap[prod.productId];
+                    const defaultP = Number(
+                        prod.defaultPrice > 0 ? prod.defaultPrice : (prod.originalResolvedPrice ?? prod.basePrice ?? prod.price ?? 0)
+                    );
+                    if (customEntry !== undefined && Number.isFinite(Number(customEntry.price))) {
+                        const custP = Number(customEntry.price);
+                        formik.setFieldValue(`products.${idx}.price`, custP);
+                        formik.setFieldValue(`products.${idx}.sellingPrice`, custP);
+                        formik.setFieldValue(`products.${idx}.basePrice`, custP);
+                        formik.setFieldValue(`products.${idx}.originalResolvedPrice`, custP);
+                        formik.setFieldValue(`products.${idx}.defaultPrice`, defaultP);
+                        formik.setFieldValue(`products.${idx}.isCustomerPrice`, true);
+                    } else if (prod.isCustomerPrice || prod.priceEdited) {
+                        formik.setFieldValue(`products.${idx}.price`, defaultP);
+                        formik.setFieldValue(`products.${idx}.sellingPrice`, defaultP);
+                        formik.setFieldValue(`products.${idx}.basePrice`, defaultP);
+                        formik.setFieldValue(`products.${idx}.originalResolvedPrice`, defaultP);
+                        formik.setFieldValue(`products.${idx}.isCustomerPrice`, false);
+                    }
+                    formik.setFieldValue(`products.${idx}.priceEdited`, false);
+                    formik.setFieldValue(`products.${idx}.priceUpdateMode`, '');
+                });
             }
         } catch (error) {
             console.error('Failed to fetch customer details:', error);
@@ -2309,9 +2492,46 @@ const OrderWizard = () => {
         }
     };
 
+    const handleApplyPriceEdit = (index, { price, mode }) => {
+        const parsed = Number(price);
+        if (!Number.isFinite(parsed) || parsed < 0) return;
+        const product = formik.values.products?.[index];
+        if (!product) return;
+
+        formik.setFieldValue(`products.${index}.price`, parsed);
+        formik.setFieldValue(`products.${index}.sellingPrice`, parsed);
+        formik.setFieldValue(`products.${index}.priceEdited`, true);
+        formik.setFieldValue(`products.${index}.priceUpdateMode`, mode === 'PERMANENT' ? 'PERMANENT' : 'ORDER_ONLY');
+
+        if (product.originalResolvedPrice === undefined || product.originalResolvedPrice === null) {
+            formik.setFieldValue(`products.${index}.originalResolvedPrice`, Number(product.basePrice ?? product.price ?? parsed));
+        }
+
+        toast.success(
+            mode === 'PERMANENT'
+                ? `Price set to ₹${parsed} (will update permanently for this customer)`
+                : `Price set to ₹${parsed} (this order only)`
+        );
+    };
+
+    const handleResetPriceEdit = (index) => {
+        const product = formik.values.products?.[index];
+        if (!product) return;
+        const restored = Number(
+            product.originalResolvedPrice !== undefined && product.originalResolvedPrice !== null
+                ? product.originalResolvedPrice
+                : (product.basePrice ?? product.defaultPrice ?? 0)
+        );
+        formik.setFieldValue(`products.${index}.price`, restored);
+        formik.setFieldValue(`products.${index}.sellingPrice`, restored);
+        formik.setFieldValue(`products.${index}.priceEdited`, false);
+        formik.setFieldValue(`products.${index}.priceUpdateMode`, '');
+    };
+
     const handleSellingPriceBlur = (index) => {
         const product = formik.values.products?.[index];
         if (!product) return;
+        if (canEditPrice) return;
         const baseP = Number(product.basePrice || 0);
         const enteredP = Number(product.price);
 
@@ -2345,17 +2565,23 @@ const OrderWizard = () => {
                 formik.values.products = finalProducts;
             }
 
-            // Selling price cannot decrease below base price in any case
+            // Price validation: authorized users can adjust price up or down during order creation
             for (let i = 0; i < finalProducts.length; i++) {
                 const prod = finalProducts[i];
                 if (prod.productName || prod.productId) {
-                    const baseP = Number(prod.basePrice || 0);
-                    const currentP = Number(prod.price || 0);
-                    if (baseP > 0 && currentP < baseP) {
-                        toast.error(`Product ${i + 1} (${prod.productName || 'Item'}): Selling price cannot be decreased below original price (₹${baseP})`);
-                        formik.setFieldValue(`products.${i}.price`, baseP);
-                        formik.setFieldValue(`products.${i}.sellingPrice`, baseP);
+                    const currentP = Number(prod.price ?? 0);
+                    if (!Number.isFinite(currentP) || currentP < 0) {
+                        toast.error(`Product ${i + 1} (${prod.productName || 'Item'}): Price must be 0 or greater`);
                         return;
+                    }
+                    if (!canEditPrice) {
+                        const baseP = Number(prod.basePrice || 0);
+                        if (baseP > 0 && currentP < baseP) {
+                            toast.error(`Product ${i + 1} (${prod.productName || 'Item'}): Selling price cannot be decreased below original price (₹${baseP})`);
+                            formik.setFieldValue(`products.${i}.price`, baseP);
+                            formik.setFieldValue(`products.${i}.sellingPrice`, baseP);
+                            return;
+                        }
                     }
                 }
             }
@@ -2446,8 +2672,18 @@ const OrderWizard = () => {
                     {raw.coating && <span>Coating: <strong className="text-gray-700">{raw.coating}</strong></span>}
                 </div>
                 <div className="flex flex-wrap justify-between items-center w-full text-xs mt-2 pt-2 border-t border-dashed border-gray-100 gap-y-2">
-                    <div className="flex flex-wrap gap-3 text-gray-600 font-bold">
-                        <span>Selling Price: <span className="text-emerald-600 font-extrabold">₹{raw.sellingPrice != null && Number(raw.sellingPrice) > 0 ? raw.sellingPrice : (raw.price || 0)}</span></span>
+                    <div className="flex flex-wrap gap-3 text-gray-600 font-bold items-center">
+                        <span className="flex items-center gap-1">
+                            Selling Price:{' '}
+                            <span className="text-emerald-600 font-extrabold">
+                                ₹{raw.isCustomerPrice ? (raw.sellingPrice ?? raw.price ?? 0) : (raw.sellingPrice != null && Number(raw.sellingPrice) > 0 ? raw.sellingPrice : (raw.price || 0))}
+                            </span>
+                            {raw.isCustomerPrice && (
+                                <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 uppercase">
+                                    Customer Price
+                                </span>
+                            )}
+                        </span>
                         <span>MRP: <span className="text-gray-400 line-through">₹{raw.mrp || 0}</span></span>
                         <span>GST: <span className="text-purple-600">{raw.gst || 0}%</span></span>
                     </div>
@@ -3812,10 +4048,11 @@ const OrderWizard = () => {
                                                                             ? Number(targetBatch.costPrice)
                                                                             : sPrice);
 
-                                                                    if (sPrice > 0) {
+                                                                    if (sPrice > 0 && !product.isCustomerPrice && !product.priceEdited) {
                                                                         formik.setFieldValue(`products.${index}.price`, sPrice);
                                                                         formik.setFieldValue(`products.${index}.sellingPrice`, sPrice);
                                                                         formik.setFieldValue(`products.${index}.basePrice`, sPrice);
+                                                                        formik.setFieldValue(`products.${index}.originalResolvedPrice`, sPrice);
                                                                     }
                                                                     if (bPrice > 0) {
                                                                         formik.setFieldValue(`products.${index}.buyingPrice`, bPrice);
@@ -4047,35 +4284,65 @@ const OrderWizard = () => {
                                                         </select>
                                                     </td>
 
-                                                    {/* Price Input */}
-                                                    <td className="px-2 py-2 border-r border-gray-100 min-w-[95px] text-center">
-                                                        <div className="flex flex-col items-center justify-center">
-                                                            <input
-                                                                type="number"
-                                                                step="any"
-                                                                min={product.basePrice || 0}
-                                                                className={`w-20 h-8 text-xs text-center mx-auto bg-white border rounded-lg px-1.5 py-1 outline-none focus:ring-2 transition-all font-bold disabled:bg-gray-100 disabled:text-gray-400 disabled:cursor-not-allowed ${
-                                                                    Number(product.price) > Number(product.basePrice || 0) && Number(product.basePrice || 0) > 0
-                                                                        ? 'border-emerald-500 text-emerald-700 bg-emerald-50/30 focus:border-emerald-600 focus:ring-emerald-400/20'
-                                                                        : 'border-gray-200 text-gray-800 focus:border-erp-accent focus:ring-erp-accent/20'
-                                                                }`}
-                                                                name={`products.${index}.price`}
-                                                                value={product.price}
-                                                                onChange={(e) => {
-                                                                    const val = e.target.value;
-                                                                    formik.setFieldValue(`products.${index}.price`, val);
-                                                                    formik.setFieldValue(`products.${index}.sellingPrice`, val);
-                                                                }}
-                                                                onBlur={() => handleSellingPriceBlur(index)}
-                                                                disabled={isReadOnly}
-                                                                onClick={(e) => e.stopPropagation()}
-                                                                title={product.basePrice > 0 ? `Original Price: ₹${product.basePrice} (Can increase, cannot decrease)` : 'Selling Price'}
-                                                            />
-                                                            {Number(product.price) > Number(product.basePrice || 0) && Number(product.basePrice || 0) > 0 && (
-                                                                <span className="text-[9px] font-bold text-emerald-600 leading-none mt-0.5" title={`Original base: ₹${product.basePrice}`}>
-                                                                    +₹{(Number(product.price) - Number(product.basePrice)).toFixed(2)}
-                                                                </span>
+                                                    {/* Price Input (Click to Edit with This Order Only / Update Permanently) */}
+                                                    <td className="px-2 py-2 border-r border-gray-100 min-w-[115px] text-center">
+                                                        <div className="flex flex-col items-center justify-center gap-0.5">
+                                                            {canEditPrice ? (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={(e) => {
+                                                                        e.stopPropagation();
+                                                                        setPriceEditModal({ isOpen: true, index });
+                                                                    }}
+                                                                    title="Click to edit price (This Order Only or Update Permanently for this customer)"
+                                                                    className={`group flex items-center justify-center gap-1 min-w-[88px] h-8 px-2 text-xs font-bold border rounded-lg transition-all cursor-pointer ${
+                                                                        product.priceEdited
+                                                                            ? product.priceUpdateMode === 'PERMANENT'
+                                                                                ? 'border-[#2980B9] bg-[#eaf4fb]/70 text-[#1F618D] hover:bg-[#eaf4fb]'
+                                                                                : 'border-amber-400 bg-amber-50/70 text-amber-800 hover:bg-amber-50'
+                                                                            : product.isCustomerPrice
+                                                                                ? 'border-emerald-400 bg-emerald-50/60 text-emerald-700 hover:bg-emerald-50'
+                                                                                : 'border-gray-200 bg-white text-gray-800 hover:border-[#2980B9] hover:text-[#1F618D]'
+                                                                    }`}
+                                                                >
+                                                                    <span>₹{Number(product.price ?? 0)}</span>
+                                                                    <Icon icon="lucide:pencil" className="text-[11px] opacity-60 group-hover:opacity-100 shrink-0" />
+                                                                </button>
+                                                            ) : (
+                                                                <input
+                                                                    type="number"
+                                                                    step="any"
+                                                                    className="w-20 h-8 text-xs text-center mx-auto bg-gray-100 border border-gray-200 rounded-lg px-1.5 py-1 font-bold text-gray-500 cursor-not-allowed"
+                                                                    name={`products.${index}.price`}
+                                                                    value={product.price}
+                                                                    disabled
+                                                                    readOnly
+                                                                    title={isEditMode && !isLoadedDraftOrder ? 'Price cannot be edited on submitted/completed orders' : 'You do not have permission to edit prices'}
+                                                                />
                                                             )}
+                                                            {product.priceEdited ? (
+                                                                <span
+                                                                    className={`text-[9px] font-bold px-1.5 py-0.2 rounded-full leading-tight ${
+                                                                        product.priceUpdateMode === 'PERMANENT'
+                                                                            ? 'bg-blue-50 text-[#1F618D] border border-blue-200'
+                                                                            : 'bg-amber-50 text-amber-700 border border-amber-200'
+                                                                    }`}
+                                                                    title={
+                                                                        product.priceUpdateMode === 'PERMANENT'
+                                                                            ? 'Will be saved permanently for this customer'
+                                                                            : 'Applies to this order only'
+                                                                    }
+                                                                >
+                                                                    {product.priceUpdateMode === 'PERMANENT' ? 'Permanent' : 'This Order'}
+                                                                </span>
+                                                            ) : product.isCustomerPrice ? (
+                                                                <span
+                                                                    className="text-[9px] font-bold px-1.5 py-0.2 rounded-full leading-tight bg-emerald-50 text-emerald-700 border border-emerald-200"
+                                                                    title={`Default product price: ₹${product.defaultPrice ?? product.basePrice ?? 0}`}
+                                                                >
+                                                                    Customer Price
+                                                                </span>
+                                                            ) : null}
                                                         </div>
                                                     </td>
                                                     {/* Buying Price Input */}
@@ -4588,10 +4855,11 @@ const OrderWizard = () => {
                                                                         ? Number(targetBatch.costPrice)
                                                                         : sPrice);
 
-                                                                if (sPrice > 0) {
+                                                                if (sPrice > 0 && !product.isCustomerPrice && !product.priceEdited) {
                                                                     formik.setFieldValue(`products.${index}.price`, sPrice);
                                                                     formik.setFieldValue(`products.${index}.sellingPrice`, sPrice);
                                                                     formik.setFieldValue(`products.${index}.basePrice`, sPrice);
+                                                                    formik.setFieldValue(`products.${index}.originalResolvedPrice`, sPrice);
                                                                 }
                                                                 if (bPrice > 0) {
                                                                     formik.setFieldValue(`products.${index}.buyingPrice`, bPrice);
@@ -4730,32 +4998,52 @@ const OrderWizard = () => {
                                                     <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider">
                                                         Selling Price (₹)
                                                     </label>
-                                                    {Number(product.price) > Number(product.basePrice || 0) && Number(product.basePrice || 0) > 0 && (
-                                                        <span className="text-[9px] font-bold text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
-                                                            +₹{(Number(product.price) - Number(product.basePrice)).toFixed(2)}
+                                                    {product.priceEdited ? (
+                                                        <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${
+                                                            product.priceUpdateMode === 'PERMANENT'
+                                                                ? 'text-[#1F618D] bg-blue-50 border-blue-200'
+                                                                : 'text-amber-700 bg-amber-50 border-amber-200'
+                                                        }`}>
+                                                            {product.priceUpdateMode === 'PERMANENT' ? 'Permanent' : 'This Order'}
                                                         </span>
-                                                    )}
+                                                    ) : product.isCustomerPrice ? (
+                                                        <span className="text-[9px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
+                                                            Customer Price
+                                                        </span>
+                                                    ) : null}
                                                 </div>
-                                                <input
-                                                    type="number"
-                                                    step="any"
-                                                    min={product.basePrice || 0}
-                                                    className={`w-full text-xs font-semibold text-center bg-white border rounded-xl px-2 py-2.5 outline-none focus:ring-2 transition-all disabled:bg-gray-100 disabled:text-gray-400 disabled:cursor-not-allowed ${
-                                                        Number(product.price) > Number(product.basePrice || 0) && Number(product.basePrice || 0) > 0
-                                                            ? 'border-emerald-500 text-emerald-700 bg-emerald-50/20'
-                                                            : 'border-gray-200 text-gray-800 focus:border-[#2980B9]'
-                                                    }`}
-                                                    name={`products.${index}.price`}
-                                                    value={product.price}
-                                                    onChange={(e) => {
-                                                        const val = e.target.value;
-                                                        formik.setFieldValue(`products.${index}.price`, val);
-                                                        formik.setFieldValue(`products.${index}.sellingPrice`, val);
-                                                    }}
-                                                    onBlur={() => handleSellingPriceBlur(index)}
-                                                    disabled={isReadOnly}
-                                                    title={product.basePrice > 0 ? `Original Price: ₹${product.basePrice} (Can increase, cannot decrease)` : 'Selling Price'}
-                                                />
+                                                {canEditPrice ? (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setPriceEditModal({ isOpen: true, index })}
+                                                        className={`w-full flex items-center justify-between text-xs font-bold border rounded-xl px-3 py-2.5 transition-all ${
+                                                            product.priceEdited
+                                                                ? product.priceUpdateMode === 'PERMANENT'
+                                                                    ? 'border-[#2980B9] bg-[#eaf4fb]/70 text-[#1F618D]'
+                                                                    : 'border-amber-400 bg-amber-50/70 text-amber-800'
+                                                                : product.isCustomerPrice
+                                                                    ? 'border-emerald-400 bg-emerald-50/60 text-emerald-700'
+                                                                    : 'border-gray-200 bg-white text-gray-800'
+                                                        }`}
+                                                    >
+                                                        <span>₹{Number(product.price ?? 0)}</span>
+                                                        <span className="flex items-center gap-1 text-[10px] font-semibold opacity-75">
+                                                            <Icon icon="lucide:pencil" className="text-xs" />
+                                                            Edit
+                                                        </span>
+                                                    </button>
+                                                ) : (
+                                                    <input
+                                                        type="number"
+                                                        step="any"
+                                                        className="w-full text-xs font-semibold text-center bg-gray-100 border border-gray-200 rounded-xl px-2 py-2.5 text-gray-500 cursor-not-allowed"
+                                                        name={`products.${index}.price`}
+                                                        value={product.price}
+                                                        disabled
+                                                        readOnly
+                                                        title={isEditMode && !isLoadedDraftOrder ? 'Price cannot be edited on submitted/completed orders' : 'You do not have permission to edit prices'}
+                                                    />
+                                                )}
                                             </div>
                                             {/* Buying Price & MRP Row */}
                                             <div className="grid grid-cols-2 gap-3">
@@ -5375,6 +5663,25 @@ const OrderWizard = () => {
                 </div>,
                 document.body
             )}
+
+            {/* Price Edit Modal (This Order Only / Update Permanently for Customer) */}
+            <PriceEditModal
+                isOpen={priceEditModal.isOpen}
+                onClose={() => setPriceEditModal({ isOpen: false, index: null })}
+                product={priceEditModal.index !== null ? formik.values.products[priceEditModal.index] : null}
+                customerName={selectedCustomer?.shopName || selectedCustomer?.ownerName || ''}
+                hasCustomer={Boolean(formik.values.customerId)}
+                onApply={(payload) => {
+                    if (priceEditModal.index !== null) {
+                        handleApplyPriceEdit(priceEditModal.index, payload);
+                    }
+                }}
+                onReset={() => {
+                    if (priceEditModal.index !== null) {
+                        handleResetPriceEdit(priceEditModal.index);
+                    }
+                }}
+            />
         </div>
     );
 };

@@ -1,12 +1,15 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { Icon } from '@iconify/react';
 import { toast } from 'react-toastify';
 import { Box, alpha, useTheme } from '@mui/material';
+import { useSelector } from 'react-redux';
 import * as dropdownService from '../services/dropdownService';
 import ConfirmationModal from '../components/ui/ConfirmationModal';
 import SearchableSelect from '../components/ui/SearchableSelect';
 import Input from '../components/ui/Input';
+import OrderPriceAccessSettings from '../components/settings/OrderPriceAccessSettings';
+import { selectCurrentUser } from '../store/slices/authSlice';
 
 const TABS = [
     { id: 'plants', label: 'Plants', icon: 'lucide:factory', entityName: 'Plant' },
@@ -17,10 +20,20 @@ const TABS = [
     { id: 'categories', label: 'Categories', icon: 'lucide:tags', entityName: 'Category' },
     { id: 'specific-labs', label: 'Specific Labs', icon: 'lucide:microscope', entityName: 'Specific Lab' },
     { id: 'bank-accounts', label: 'Bank Accounts', icon: 'lucide:landmark', entityName: 'Bank Account' },
+    { id: 'order-price-access', label: 'Order Price Access', icon: 'lucide:badge-indian-rupee', entityName: 'Price Access', adminOnly: true },
 ];
 
 export default function Settings() {
     const theme = useTheme();
+    const currentUser = useSelector(selectCurrentUser);
+    const isAdminOrSuperAdmin = useMemo(() => {
+        const empType = (currentUser?.EmployeeType || '').toString().toUpperCase();
+        return ['SUPERADMIN', 'ADMIN', 'PLATFORM_OWNER'].includes(empType);
+    }, [currentUser]);
+    const visibleTabs = useMemo(
+        () => TABS.filter((tab) => !tab.adminOnly || isAdminOrSuperAdmin),
+        [isAdminOrSuperAdmin]
+    );
     const [activeTab, setActiveTab] = useState('plants');
     const [items, setItems] = useState([]);
     const [loading, setLoading] = useState(false);
@@ -141,6 +154,7 @@ export default function Settings() {
 
     // Load data items
     const loadItems = useCallback(async () => {
+        if (activeTab === 'order-price-access') return;
         setLoading(true);
         try {
             const config = getTabConfig(activeTab);
@@ -404,13 +418,15 @@ export default function Settings() {
                         Isolated dropdown configurations — manage plants, labs, fitting locations, courier partners, and inventory taxonomy
                     </p>
                 </div>
-                <button
-                    onClick={handleAddClick}
-                    className="w-full md:w-auto flex items-center justify-center gap-2 px-5 py-2.5 bg-[#2980B9] hover:bg-[#2471A3] text-white text-xs font-semibold rounded-xl transition-all shadow-xs active:scale-95 flex-shrink-0"
-                >
-                    <Icon icon="lucide:plus" className="text-base" />
-                    Add New {currentTabConfig?.entityName}
-                </button>
+                {activeTab !== 'order-price-access' && (
+                    <button
+                        onClick={handleAddClick}
+                        className="w-full md:w-auto flex items-center justify-center gap-2 px-5 py-2.5 bg-[#2980B9] hover:bg-[#2471A3] text-white text-xs font-semibold rounded-xl transition-all shadow-xs active:scale-95 flex-shrink-0"
+                    >
+                        <Icon icon="lucide:plus" className="text-base" />
+                        Add New {currentTabConfig?.entityName}
+                    </button>
+                )}
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-4 gap-6 items-start">
@@ -422,7 +438,7 @@ export default function Settings() {
                     
                     {/* Responsive horizontal scrollable icon bar on mobile, vertical stack on desktop */}
                     <div className="flex flex-row overflow-x-auto custom-scrollbar sm:flex-col gap-1.5 pb-1 sm:pb-0">
-                        {TABS.map((tab) => {
+                        {visibleTabs.map((tab) => {
                             const isActive = activeTab === tab.id;
                             return (
                                 <button
@@ -449,6 +465,10 @@ export default function Settings() {
 
                 {/* Right Side Content Pane */}
                 <div className="lg:col-span-3 space-y-4">
+                    {activeTab === 'order-price-access' ? (
+                        <OrderPriceAccessSettings />
+                    ) : (
+                        <>
                     {/* Filters bar */}
                     <div className="bg-white p-4 rounded-2xl border border-slate-100 shadow-xs flex flex-col sm:flex-row gap-3 items-center">
                         <div className="flex-1 w-full relative">
@@ -651,6 +671,8 @@ export default function Settings() {
                             </table>
                         </div>
                     </div>
+                        </>
+                    )}
                 </div>
             </div>
 
