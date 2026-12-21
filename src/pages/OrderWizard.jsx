@@ -1823,16 +1823,55 @@ const OrderWizard = () => {
     }, []);
 
     // Handle Product Name Search
-    // Local stores for search debounce, race-guard sequence, and latest customerId (avoids stale closures)
+    // Local stores for search debounce, race-guard request ID, and latest customerId (avoids stale closures)
     const searchTimeout = useRef(null);
-    const searchSeqRef = useRef(0);
+    const searchRequestId = useRef(0);
     const customerIdRef = useRef(formik.values.customerId || '');
     customerIdRef.current = formik.values.customerId || '';
+
+    const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+    const filterAndSortProducts = (items, query) => {
+        const q = (query || '').trim();
+        if (!q) return items;
+        const lowerQ = q.toLowerCase();
+        const wordStartRe = new RegExp(`(?:^|[\\s\\-_/.,(])${escapeRegExp(q)}`, 'i');
+
+        const getRank = (item) => {
+            const name = (item?.label || item?.productName || item?.name || '').trim();
+            const lowerName = name.toLowerCase();
+            if (lowerName === lowerQ) return 0;
+            if (lowerName.startsWith(lowerQ)) return 1;
+            if (wordStartRe.test(name)) return 2;
+            if (lowerName.includes(lowerQ)) return 3;
+            return 4;
+        };
+
+        return items
+            .map(item => ({ item, rank: getRank(item) }))
+            .filter(entry => entry.rank < 4)
+            .sort((a, b) => {
+                if (a.rank !== b.rank) return a.rank - b.rank;
+                const nameA = (a.item?.label || a.item?.productName || a.item?.name || '').toLowerCase();
+                const nameB = (b.item?.label || b.item?.productName || b.item?.name || '').toLowerCase();
+                const posA = nameA.indexOf(lowerQ);
+                const posB = nameB.indexOf(lowerQ);
+                if (posA !== posB) return posA - posB;
+                return nameA.localeCompare(nameB);
+            })
+            .map(entry => entry.item);
+    };
 
     const searchProductsForIndex = (search = '', index, explicitCustomerId = undefined) => {
         if (searchTimeout.current) clearTimeout(searchTimeout.current);
 
-        const reqSeq = ++searchSeqRef.current;
+        const requestId = ++searchRequestId.current;
+        const trimmedSearch = (search || '').trim();
+
+        setLoadingProductNames(true);
+        if (trimmedSearch) {
+            setProductNames(prev => filterAndSortProducts(prev, trimmedSearch));
+        }
 
         searchTimeout.current = setTimeout(async () => {
             const product = formik.values.products[index];
@@ -1844,11 +1883,10 @@ const OrderWizard = () => {
                 ? explicitCustomerId
                 : (customerIdRef.current || formik.values.customerId || '');
 
-            console.log('Searching products for index:', index, { search, brand: brandName, category: categoryName, customerId: activeCustomerId });
-            setLoadingProductNames(true);
+            console.log('Searching products for index:', index, { search: trimmedSearch, brand: brandName, category: categoryName, customerId: activeCustomerId });
             try {
                 const response = await getProductNames(
-                    search,
+                    trimmedSearch,
                     1,
                     100,
                     brandName,
@@ -1856,14 +1894,14 @@ const OrderWizard = () => {
                     activeCustomerId
                 );
                 // Ignore stale responses that resolved after a newer search/customer switch
-                if (reqSeq !== searchSeqRef.current) return;
+                if (requestId !== searchRequestId.current) return;
 
                 const rawData = response?.data || response;
                 const items = Array.isArray(rawData?.data)
                     ? rawData.data
                     : (Array.isArray(rawData) ? rawData : (Array.isArray(response) ? response : []));
                 console.log('Fetched products:', items);
-                setProductNames(items.map(p => {
+                const mapped = items.map(p => {
                     const sellingP = p.sellingPrice != null && Number(p.sellingPrice) >= 0 && p.isCustomerPrice
                         ? Number(p.sellingPrice)
                         : (p.sellingPrice != null && Number(p.sellingPrice) > 0 ? Number(p.sellingPrice) : Number(p.price || p.mrp || 0));
@@ -1886,11 +1924,14 @@ const OrderWizard = () => {
                             _priceCustomerId: activeCustomerId,
                         }
                     };
-                }));
+                });
+                setProductNames(trimmedSearch ? filterAndSortProducts(mapped, trimmedSearch) : mapped);
             } catch (error) {
-                console.error('Failed to fetch product names:', error);
+                if (requestId === searchRequestId.current) {
+                    console.error('Failed to fetch product names:', error);
+                }
             } finally {
-                if (reqSeq === searchSeqRef.current) {
+                if (requestId === searchRequestId.current) {
                     setLoadingProductNames(false);
                 }
             }
